@@ -10,6 +10,10 @@
 
 ### Fixes
 
+- Launch caller-selected ordinary UNC executable paths through the Windows process owner while preserving explicit path and Job Object handling. [#2136](https://github.com/morluto/rea/pull/2136). Thanks @Zhong-fan.
+
+- Preserve Windows portable raw stdin and MCP bytes without retaining reads in the calling PowerShell session, and keep verifier child processes under their command owner. [#2136](https://github.com/morluto/rea/pull/2136). Thanks @Zhong-fan.
+
 - Mark BAML documents with unread bytes after DocumentEnd as partially decoded while retaining their parsed elements, bindings and resource references. [#18522](https://github.com/morluto/rea/pull/18522). Thanks @xu91102.
 
 - Use registered CLI commands in selector-recovery guidance while preserving MCP tool names, provider context, and explicitly excluded values. [#14162](https://github.com/morluto/rea/issues/14162).
@@ -91,6 +95,8 @@
 - Search and page retained Evidence summaries and find records that directly reference a given Evidence ID. Native Evidence can record the selected provider, evaluated candidates, and the executable selected from an Apple bundle. [#9084](https://github.com/morluto/rea/pull/9084) [#11709](https://github.com/morluto/rea/pull/11709) [#9668](https://github.com/morluto/rea/pull/9668) [#12744](https://github.com/morluto/rea/pull/12744) [b8995f8](https://github.com/morluto/rea/commit/b8995f81489dda3e7f8be61317f366b7fabd97c7). Thanks @2SinceJuly, @Afloat16, @g1at, @gensokyo-dev, @vincentkoc, @xu91102.
 - Persist provider settings with `rea config` for use by both the CLI and MCP. Environment overrides still take precedence. Doctor and uninstall can discover project-scoped MCP registrations for supported clients. [#3023](https://github.com/morluto/rea/pull/3023) [morluto/rea#3016](https://github.com/morluto/rea/issues/3016) [#7283](https://github.com/morluto/rea/pull/7283) [morluto/rea#7181](https://github.com/morluto/rea/issues/7181). Thanks @HarsH-1877, @Jackzigen, @jonidimo, @Selene0623, @zigenhan-sketch.
 - Use `rea list-procedures` to produce a native procedure inventory for matching, and read terminal failures in a compact human-readable format. [#14241](https://github.com/morluto/rea/pull/14241) [morluto/rea#14185](https://github.com/morluto/rea/issues/14185) [#14355](https://github.com/morluto/rea/pull/14355) [morluto/rea#14348](https://github.com/morluto/rea/issues/14348).
+
+- Prepare a relocatable Windows x64 bundle with Node, production dependencies and native controls for local CLI/MCP use without Node or npm installed on the destination. [#2136](https://github.com/morluto/rea/pull/2136). Thanks @Zhong-fan.
 
 ### Fixes
 
