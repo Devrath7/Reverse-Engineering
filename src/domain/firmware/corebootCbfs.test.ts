@@ -1,0 +1,306 @@
+import { describe, expect, it } from "vitest";
+import {
+  COREBOOT_CBFS_SELF_MAX_SEGMENTS,
+  COREBOOT_CBFS_SELF_SEGMENT_BYTES,
+  COREBOOT_FMAP_AREAS_LIMIT,
+  COREBOOT_FMAP_MAX_AREAS,
+  createCorebootCbfsPathRegistry,
+  findFmapOffset,
+  hasCorebootCbfsSignature,
+  normalizeCorebootCbfsEntryPath,
+  parseCorebootCbfsFileHeader,
+  parseCorebootCbfsMasterHeader,
+  parseCorebootFmap,
+  parseCorebootLegacyStageHeader,
+  parseCorebootSelfPayloadHeader,
+} from "./corebootCbfs.js";
+import {
+  buildCorebootCbfsRom,
+  buildSyntheticSelfPayload,
+} from "./corebootCbfs.fixture.js";
+
+describe("Coreboot CBFS & FMAP parser", () => {
+  it("recognizes FMAP-backed and standalone LARCHIVE CBFS ROMs and rejects unrelated bytes", () => {
+    expect(hasCorebootCbfsSignature(buildCorebootCbfsRom())).toBe(true);
+    expect(
+      hasCorebootCbfsSignature(
+        buildCorebootCbfsRom({ includeFmap: false, includeMasterHeader: true }),
+      ),
+    ).toBe(true);
+    expect(
+      hasCorebootCbfsSignature(Buffer.from("\x7fELF\x02\x01\x01\x00")),
+    ).toBe(false);
+    // Bogus LARCHIVE with zero data offset is rejected.
+    const bad = Buffer.alloc(64, 0);
+    bad.write("LARCHIVE", 0, "ascii");
+    expect(hasCorebootCbfsSignature(bad)).toBe(false);
+  });
+
+  it("parses FMAP areas, CBFS master header, LARCHIVE extended attributes, and SELF payload headers", () => {
+    const rom = buildCorebootCbfsRom({
+      architecture: 0xc001_d0de, // riscv
+    });
+    const fmapOff = findFmapOffset(rom);
+    expect(fmapOff).toBe(0);
+
+    const fmap = parseCorebootFmap(rom, 0, rom.length);
+    expect(fmap.ok).toBe(true);
+    if (!fmap.ok) return;
+    expect(fmap.value.name).toBe("FLASH");
+    expect(fmap.value.areas.map((a) => a.name)).toEqual([
+      "BIOS",
+      "FMAP",
+      "COREBOOT",
+    ]);
+    expect(fmap.value.areas[1]?.flags).toEqual(["static", "ro"]);
+
+    // Verify ORBC master header via top-of-ROM relative pointer.
+    const rel = rom.readInt32LE(rom.length - 4);
+    const mhOff = rom.length + rel;
+    const mh = parseCorebootCbfsMasterHeader(
+      rom.subarray(mhOff, mhOff + 32),
+      mhOff,
+    );
+    expect(mh).toMatchObject({
+      version: "v2",
+      rom_size: rom.length,
+      alignment: 64,
+      architecture: "riscv",
+    });
+
+    // Parse fallback/romstage entry with BCZL + StgH + hsaH attributes.
+    const romstageOff = rom.indexOf(Buffer.from("fallback/romstage")) - 24;
+    const entry = parseCorebootCbfsFileHeader(
+      rom.subarray(romstageOff, romstageOff + 256),
+      romstageOff,
+    );
+    expect(entry.ok).toBe(true);
+    if (!entry.ok) return;
+    expect(entry.value).toMatchObject({
+      name: "fallback/romstage",
+      fileType: "stage",
+      compression: "none",
+      loadAddress: "0xfffe0000",
+      entryOffset: 0x10,
+      memoryLength: 0x2000,
+      declaredHashAlgorithm: "sha256",
+      declaredHashHex: "a".repeat(64),
+    });
+
+    // Parse 28-byte multi-segment SELF payload (CODE + DATA + ENTR).
+    const selfBuf = buildSyntheticSelfPayload(
+      0x0020_0000n,
+      Buffer.from([0x90, 0xc3, 0x00, 0x00]),
+      [Buffer.from("DATA_SEG")],
+    );
+    expect(parseCorebootSelfPayloadHeader(selfBuf)).toEqual({
+      entryPoint: "0x200000",
+      segmentCount: 2,
+      truncatedByProbe: false,
+    });
+
+    // Unterminated SELF payload filling the 64-segment probe reports truncatedByProbe.
+    const bigSelf = Buffer.alloc(
+      (COREBOOT_CBFS_SELF_MAX_SEGMENTS + 2) * COREBOOT_CBFS_SELF_SEGMENT_BYTES,
+    );
+    for (let i = 0; i < COREBOOT_CBFS_SELF_MAX_SEGMENTS + 2; i++) {
+      bigSelf.write("CODE", i * COREBOOT_CBFS_SELF_SEGMENT_BYTES, "ascii");
+    }
+    expect(
+      parseCorebootSelfPayloadHeader(
+        bigSelf.subarray(
+          0,
+          COREBOOT_CBFS_SELF_MAX_SEGMENTS * COREBOOT_CBFS_SELF_SEGMENT_BYTES,
+        ),
+        bigSelf.length,
+      ),
+    ).toEqual({
+      entryPoint: null,
+      segmentCount: COREBOOT_CBFS_SELF_MAX_SEGMENTS,
+      truncatedByProbe: true,
+    });
+
+    // Parse legacy CBFS_TYPE_LEGACY_STAGE (0x10) 28-byte subheader.
+    const legacyStage = Buffer.alloc(28);
+    legacyStage.writeUInt32LE(1, 0); // lzma
+    legacyStage.writeBigUInt64LE(0xfffc_0320n, 4); // entry
+    legacyStage.writeBigUInt64LE(0xfffc_0300n, 12); // load
+    legacyStage.writeUInt32LE(15784, 20); // stored len
+    legacyStage.writeUInt32LE(182008, 24); // memlen
+    expect(parseCorebootLegacyStageHeader(legacyStage, 15812)).toEqual({
+      compression: "lzma",
+      loadAddress: "0xfffc0300",
+      entryOffset: 0x20,
+      memoryLength: 182008,
+    });
+    expect(parseCorebootLegacyStageHeader(legacyStage, 100)).toBeNull();
+  });
+
+  it("recognizes 4-byte-aligned FMAP and 4096-byte-padded LARCHIVE headers using shared rules", () => {
+    // FMAP at offset 4 with CBFS beyond the 4 KiB scan window.
+    const rom4 = buildCorebootCbfsRom({
+      fmapOffset: 4,
+      cbfsStart: 0x2000,
+      romSize: 0x4000,
+    });
+    expect(findFmapOffset(rom4, 4096)).toBe(4);
+    expect(hasCorebootCbfsSignature(rom4.subarray(0, 4096), rom4.length)).toBe(
+      true,
+    );
+
+    // Direct CBFS starting with a 4096-byte-padded aligned stage entry.
+    const paddedRom = buildCorebootCbfsRom({
+      includeFmap: false,
+      includeMasterHeader: false,
+      romSize: 0x4000,
+      entries: [
+        {
+          name: "fallback/fsp",
+          type: 0x60,
+          data: Buffer.from("FSP_ALIGNED_PAYLOAD"),
+          dataOffset: 4096,
+        },
+      ],
+    });
+    expect(
+      hasCorebootCbfsSignature(paddedRom.subarray(0, 256), paddedRom.length),
+    ).toBe(true);
+    const parsedPadded = parseCorebootCbfsFileHeader(
+      paddedRom.subarray(0, 256),
+      0,
+      { availableRegionBytes: paddedRom.length },
+    );
+    expect(parsedPadded.ok).toBe(true);
+    if (!parsedPadded.ok) return;
+    expect(parsedPadded.value.name).toBe("fallback/fsp");
+    expect(parsedPadded.value.dataOffset).toBe(4096);
+    expect(parsedPadded.value.metadataTruncatedBySlice).toBe(false);
+  });
+
+  it("preserves unknown compression and limitations for broken or undersized CBFS attributes", () => {
+    // Undersized BCZL attribute (12 bytes instead of 16).
+    const shortBczl = Buffer.alloc(12);
+    shortBczl.write("BCZL", 0, "ascii");
+    shortBczl.writeUInt32BE(12, 4);
+    shortBczl.writeUInt32BE(1, 8);
+    const romShortBczl = buildCorebootCbfsRom({
+      includeFmap: false,
+      includeMasterHeader: false,
+      entries: [
+        {
+          name: "fallback/stage",
+          type: 0x11,
+          data: Buffer.from("COMPRESSED_OR_CORRUPT"),
+          rawAttributes: shortBczl,
+        },
+      ],
+    });
+    const parsedShort = parseCorebootCbfsFileHeader(
+      romShortBczl.subarray(0, 256),
+      0,
+      { availableRegionBytes: romShortBczl.length },
+    );
+    expect(parsedShort.ok).toBe(true);
+    if (!parsedShort.ok) return;
+    expect(parsedShort.value.compression).toBe("unknown");
+    expect(parsedShort.value.attributeLimitations.length).toBeGreaterThan(0);
+
+    // Invalid attribute length (4 < 8) truncates attribute chain before compression is known.
+    const badAttr = Buffer.alloc(12);
+    badAttr.write("BCSP", 0, "ascii");
+    badAttr.writeUInt32BE(4, 4);
+    const romBadAttr = buildCorebootCbfsRom({
+      includeFmap: false,
+      includeMasterHeader: false,
+      entries: [
+        {
+          name: "fallback/stage",
+          type: 0x11,
+          data: Buffer.from("STAGE"),
+          rawAttributes: badAttr,
+        },
+      ],
+    });
+    const parsedBad = parseCorebootCbfsFileHeader(
+      romBadAttr.subarray(0, 256),
+      0,
+      { availableRegionBytes: romBadAttr.length },
+    );
+    expect(parsedBad.ok).toBe(true);
+    if (!parsedBad.ok) return;
+    expect(parsedBad.value.compression).toBe("unknown");
+    expect(parsedBad.value.attributeLimitations.length).toBeGreaterThan(0);
+  });
+
+  it("allocates collision-free paths for flat CBFS names, prefix conflicts, and generated-name collisions, and refuses excess FMAP areas", () => {
+    const registry = createCorebootCbfsPathRegistry();
+    expect(normalizeCorebootCbfsEntryPath("config", 0x400, registry)).toEqual({
+      path: "cbfs/config",
+      sanitized: false,
+    });
+    expect(
+      normalizeCorebootCbfsEntryPath("config__0x800", 0x600, registry),
+    ).toEqual({
+      path: "cbfs/config__0x800",
+      sanitized: false,
+    });
+    // Duplicate "config" at 0x800 must NOT collide with existing "config__0x800".
+    const dupConfig = normalizeCorebootCbfsEntryPath("config", 0x800, registry);
+    expect(dupConfig.sanitized).toBe(true);
+    expect(dupConfig.path).not.toBe("cbfs/config");
+    expect(dupConfig.path).not.toBe("cbfs/config__0x800");
+
+    // Prefix conflict: file "a" followed by nested "a/b" (and vice versa "d/e" then "d").
+    expect(normalizeCorebootCbfsEntryPath("a", 0x900, registry)).toEqual({
+      path: "cbfs/a",
+      sanitized: false,
+    });
+    const ab = normalizeCorebootCbfsEntryPath("a/b", 0xa00, registry);
+    expect(ab.sanitized).toBe(true);
+    expect(ab.path.startsWith("cbfs/a/")).toBe(false);
+
+    expect(normalizeCorebootCbfsEntryPath("d/e", 0xb00, registry)).toEqual({
+      path: "cbfs/d/e",
+      sanitized: false,
+    });
+    const dFile = normalizeCorebootCbfsEntryPath("d", 0xc00, registry);
+    expect(dFile.sanitized).toBe(true);
+    expect(dFile.path).not.toBe("cbfs/d");
+
+    expect(
+      normalizeCorebootCbfsEntryPath("../etc/passwd", 0xd00, registry),
+    ).toEqual({
+      path: "cbfs/entry_0xd00.bin",
+      sanitized: true,
+    });
+
+    const rom = buildCorebootCbfsRom();
+    const truncFmap = parseCorebootFmap(rom.subarray(0, 40), 0, 40);
+    expect(truncFmap.ok).toBe(false);
+    if (!truncFmap.ok) expect(truncFmap.error.kind).toBe("truncated");
+
+    // Excess FMAP area count produces a typed limit failure.
+    const hugeFmap = Buffer.alloc(64, 0);
+    hugeFmap.write("__FMAP__", 0, "ascii");
+    hugeFmap[8] = 1;
+    hugeFmap[9] = 1;
+    hugeFmap.writeUInt16LE(COREBOOT_FMAP_MAX_AREAS + 1, 54);
+    const limitFmap = parseCorebootFmap(hugeFmap, 0, hugeFmap.length);
+    expect(limitFmap.ok).toBe(false);
+    if (!limitFmap.ok) {
+      expect(limitFmap.error.kind).toBe("limit");
+      if (limitFmap.error.failure.kind === "limit") {
+        expect(limitFmap.error.failure.limit.name).toBe(
+          COREBOOT_FMAP_AREAS_LIMIT,
+        );
+      }
+    }
+
+    const badLarchive = Buffer.alloc(64, 0);
+    badLarchive.write("LARCHIVE", 0, "ascii");
+    badLarchive.writeUInt32BE(8, 20); // dataOff < 24 -> malformed
+    const malformed = parseCorebootCbfsFileHeader(badLarchive, 0);
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) expect(malformed.error.kind).toBe("malformed");
+  });
+});
