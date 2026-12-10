@@ -1,4 +1,10 @@
 import { cachedImmutableJsonIndex } from "../immutableJson.js";
+import {
+  byteBoundedItemsPageOwner,
+  selectByteBoundedViewRows,
+  type ByteBoundedPageOwner,
+} from "./byteBoundedViewRows.js";
+import { selectViewRows } from "./selectViewRows.js";
 import { completeSummaryView, selectedReportView } from "./analysisViewBase.js";
 import { viewParentIdentity } from "./viewParentIdentity.js";
 import { exactNames, matchesName, pageLimit } from "./uefiViewSelection.js";
@@ -15,7 +21,7 @@ import {
   type UefiSectionRecord,
 } from "../uefi/uefiFirmwareAnalysis.js";
 import { invalidAnalysisView } from "./analysisViewErrors.js";
-import { indexedRow, selectViewRows } from "./selectViewRows.js";
+import { indexedRow } from "./selectViewRows.js";
 import { boundedViewLimitations } from "./analysisViewCoverage.js";
 import {
   createAnalysisViewResultReader,
@@ -265,19 +271,34 @@ const selectedRows = (
   view: UefiFirmwareView,
   r: UefiInspectResult,
   index: FirmwareIndex,
+  owner: ByteBoundedPageOwner,
 ) => {
+  const page = <Row, Item>(
+    rows: readonly Row[],
+    matches: ((row: Row) => boolean) | undefined,
+    project: (row: Row, sourceIndex: number) => Item,
+  ) => {
+    const selected = selectByteBoundedViewRows(
+      rows,
+      view,
+      { matches, project },
+      owner,
+    );
+    return selected.ok
+      ? selected.value
+      : selectViewRows(rows, { ...view, limit: 1 }, matches, project);
+  };
   switch (view.collection) {
     case "volumes":
-      return selectViewRows(r.firmware_volumes, view, undefined, (v, i) => {
+      return page(r.firmware_volumes, undefined, (v, i) => {
         const { ffs_files, ...rest } = v;
         return { ...rest, file_count: ffs_files.length, source_index: i };
       });
     case "files":
-      return selectViewRows(index.files, view, fileFilter(view), fileRowOf);
+      return page(index.files, fileFilter(view), fileRowOf);
     case "sections":
-      return selectViewRows(
+      return page(
         index.sections,
-        view,
         sectionFilter(view),
         ({ file, section }, i) => ({
           ...section,
@@ -286,13 +307,13 @@ const selectedRows = (
         }),
       );
     case "unknown-regions":
-      return selectViewRows(r.unknown_regions, view, undefined, indexedRow);
+      return page(r.unknown_regions, undefined, indexedRow);
     case "integrity":
-      return selectViewRows(r.integrity, view, undefined, indexedRow);
+      return page(r.integrity, undefined, indexedRow);
     case "psp-tables":
-      return selectViewRows(r.psp_tables, view, undefined, indexedRow);
+      return page(r.psp_tables, undefined, indexedRow);
     case "psp-candidates":
-      return selectViewRows(r.psp_candidates, view, undefined, indexedRow);
+      return page(r.psp_candidates, undefined, indexedRow);
   }
 };
 
@@ -339,10 +360,21 @@ export const projectUefiFirmwareView = (
       firmwareSummary(r, index),
       r.firmware_volumes.length,
     );
-  return selectedReportView(
-    shared,
+  const details = { uefi_firmware: index.context };
+  const selected = selectedRows(
     view,
-    { uefi_firmware: index.context },
-    selectedRows(view, r, index),
+    r,
+    index,
+    byteBoundedItemsPageOwner(
+      parent.evidenceId,
+      `UEFI firmware ${view.collection}`,
+      {
+        ...shared,
+        kind: view.kind,
+        view,
+        ...details,
+      },
+    ),
   );
+  return selectedReportView(shared, view, details, selected);
 };
